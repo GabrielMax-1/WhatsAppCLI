@@ -1,0 +1,18 @@
+# Sesión y datos de WhatsApp: credenciales, claves, contactos y mensajes. NUNCA al repositorio.
+auth/
+.env
+.env.*
+
+node_modules/
+
+# Compilados y cachés de build
+build/
+build-cache/
+wa4ai.exe
+wa4ai-linux-x64
+*.tar.gz
+*.zip
+*.z01
+
+# Descargas y QR temporales
+*.png

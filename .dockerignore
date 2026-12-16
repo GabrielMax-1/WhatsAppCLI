@@ -1,0 +1,13 @@
+auth
+node_modules
+build
+build-cache
+documentation
+skill
+*.exe
+wa4ai*
+wa.*
+*.zip
+*.mjs
+API.md
+Dockerfile
