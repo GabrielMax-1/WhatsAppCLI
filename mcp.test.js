@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 const c = new Client({ name: 'test', version: '1' })
 await c.connect(new StdioClientTransport({ command: process.execPath, args: ['mcp.js', '--stdio'] }))
 const { tools } = await c.listTools()
-assert.equal(tools.length, 15)
+assert.equal(tools.length, 17)
 const llamar = (name, args = {}) => c.callTool({ name, arguments: args })
 const st = await llamar('status')
 assert.match(st.content[0].text, /Sesión iniciada|Sin sesión/)

@@ -46,7 +46,7 @@ Con un nombre, resuelve tú:
 | El usuario dice | Haz |
 |---|---|
 | "mándale X a Sara" | `send` con `chat: "Sara"`, `texto` |
-| "mándale esta foto/archivo" | `send` con `adjuntos` (`nombre` con extensión + `base64` o `url` https) y `texto` como pie |
+| "mándale esta foto/archivo" | Si ya está en `archivos`, `send` con `adjuntos: [{nombre, archivo}]` y `texto` como pie. Si no, `subir` (ver abajo) y luego `send`. `url` si ya hay un enlace https público; `base64` solo para archivos diminutos |
 | "¿qué me llegó?", "mensajes sin leer" | `unread` |
 | "qué dijo Sara", "últimos mensajes con Sara" | `messages` con `chat`, `n` |
 | "busca en el chat de X la palabra Y" | `messages` con `buscar` (y `fecha`/`desde`/`hasta` si da fechas) |
@@ -63,7 +63,8 @@ Detalles que importan:
 
 - **Lectura sin marcar.** `messages` y `unread` no marcan como leído salvo que lo pidas (`marcar_leidos` / `marcar`). Úsalo cuando el usuario diga "léelos" o "márcalos como leídos".
 - **Adjuntos recibidos.** Con `descargar: true` llegan en la respuesta (imagen, audio o archivo, máx. 20 MB en total). Sin eso, el JSON solo indica el tipo en `adjunto`.
-- **Adjuntos enviados.** Máx. 50 MB. El tipo sale de la extensión de `nombre`; `documento: true` fuerza documento; `una_vez: true` para ver una sola vez; `.ogg`/`.opus` se envía como nota de voz.
+- **Subir un archivo (sin base64).** Llama a `subir` con el `nombre` y extensión que quieras (p. ej. `volante.png`); devuelve un enlace de un solo uso (10 min). Si puedes ejecutar comandos y el archivo está a tu alcance, súbelo tú: `curl -T <ruta> <enlace>`. Si no (o falla), dile al usuario **una sola vez**: "abre este enlace y elige el archivo" y espera a que diga que ya; confirma con `archivos`. Nunca intentes escribir el contenido en base64. Lo subido dura 24 h y se puede enviar a varios chats; si caducó, pide otro enlace.
+- **Adjuntos enviados.** Máx. 50 MB; el tipo sale de la extensión de `nombre`.
 - **Historial viejo.** Si un chat tiene pocos mensajes, `messages` con `historial: true` pide más a WhatsApp.
 - **`msg`/`chat` necesitan mensajes guardados** del chat; si dice que no hay, usa `messages` con `historial: true` y repite.
 - **`group`:** acciones `crear`, `info`, `nombre`, `descripcion`, `agregar`, `quitar`, `admin`, `quitar-admin`, `modo` (`announcement|not_announcement|locked|unlocked`), `agregan` (`admins|todos`), `enlace` (`revocar: true` para uno nuevo), `unirse`, `solicitudes` (`aprobar`/`rechazar`), `efimeros` (`off|24h|7d|90d`), `salir`. Personas van en `resto`; un grupo nuevo, su nombre en `grupo`.

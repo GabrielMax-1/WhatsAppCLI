@@ -9,12 +9,12 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { AUTH } from './rutas.js'
 import { spawn } from 'node:child_process'
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { lookup } from 'node:dns/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { basename, extname, join } from 'node:path'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const MAIN = fileURLToPath(new URL('./main.js', import.meta.url))
@@ -86,6 +86,22 @@ const sinRutas = (x) => Array.isArray(x) ? x.map(sinRutas)
   : x
 
 // Los archivos de `dir` como contenido MCP: imagen, audio o recurso (blob).
+// Archivos que el usuario sube una vez (PUT /archivos/<nombre>) y que luego se envían por nombre, sin pasar el contenido por el modelo.
+const CARPETA = resolve(process.env.WA_FILES || join(dirname(resolve(AUTH)), 'archivos'))
+const NOMBRE_OK = /^[\p{L}\p{N}_][\p{L}\p{N}_.\- ()]{0,100}$/u // sin "/" ni "\": no sale de CARPETA
+const rutaSubida = (nombre) => (NOMBRE_OK.test(nombre) ? join(CARPETA, nombre) : null)
+const VIDA = 24 * 3600e3 // los archivos subidos se borran a las 24 h
+function limpiar() {
+  if (!existsSync(CARPETA)) return
+  for (const n of readdirSync(CARPETA)) if (Date.now() - statSync(join(CARPETA, n)).mtimeMs > VIDA) rmSync(join(CARPETA, n), { force: true })
+}
+const subidos = () => {
+  limpiar()
+  return existsSync(CARPETA) ? readdirSync(CARPETA).map((nombre) => { const st = statSync(join(CARPETA, nombre)); return { nombre, bytes: st.size, expira: new Date(st.mtimeMs + VIDA).toISOString() } }) : []
+}
+// Enlaces de subida de un solo uso (token → nombre). Solo en memoria: un reinicio los invalida.
+const pendientes = new Map()
+
 function archivosComoContenido(dir) {
   const bloques = []
   let total = 0
@@ -101,7 +117,7 @@ function archivosComoContenido(dir) {
   return bloques
 }
 
-function crearServidor() {
+function crearServidor(base) {
   const server = new McpServer({ name: 'wa4ai', version: '1.0.0' })
   // `--` antes de los textos libres: un texto que empiece con "-" no se confunde con una opción.
   const tool = (name, description, inputSchema, armar, opts = {}) => server.registerTool(
@@ -137,10 +153,10 @@ function crearServidor() {
   })
 
   server.registerTool('send', {
-    description: 'Envía texto y/o adjuntos (imagen, video, audio, documento) a un contacto o grupo. Solo con petición explícita del usuario. Cada adjunto va como `base64` (contenido del archivo) o como `url` https pública; máx. 50 MB. Con adjuntos, `texto` es el pie de foto.',
+    description: 'Envía texto y/o adjuntos (imagen, video, audio, documento) a un contacto o grupo. Solo con petición explícita del usuario. Cada adjunto va como `archivo` (nombre de un archivo que el usuario ya subió al servidor; ver la herramienta `archivos`: lo MEJOR para archivos grandes), `url` https pública, o `base64` (solo archivos muy pequeños); máx. 50 MB. Con adjuntos, `texto` es el pie de foto.',
     inputSchema: z.object({
       chat, texto: z.string().optional(),
-      adjuntos: z.array(z.object({ nombre: z.string().describe('Nombre con extensión (decide el tipo: .jpg, .mp4, .pdf...)'), base64: z.string().optional(), url: z.string().optional() })).optional(),
+      adjuntos: z.array(z.object({ nombre: z.string().describe('Nombre con extensión (decide el tipo: .jpg, .mp4, .pdf...)'), archivo: z.string().optional().describe('Nombre de un archivo subido (herramienta archivos)'), base64: z.string().optional(), url: z.string().optional() })).optional(),
       documento: z.boolean().optional().describe('Enviar las imágenes/videos/audios como documento'), una_vez: z.boolean().optional().describe('Ver una sola vez'),
     }).strict(), // un parámetro mal escrito (p. ej. `imagen`) falla en vez de enviar solo el texto
   }, async (a) => {
@@ -149,7 +165,14 @@ function crearServidor() {
       const rutas = []
       try {
         for (const [i, x] of (a.adjuntos ?? []).entries()) {
-          if (!x.base64 === !x.url) throw new Error(`Adjunto "${x.nombre}": indica base64 o url (uno de los dos)`)
+          if ([x.archivo, x.base64, x.url].filter(Boolean).length !== 1) throw new Error(`Adjunto "${x.nombre}": indica archivo, base64 o url (uno solo)`)
+          if (x.archivo) {
+            limpiar()
+            const subido = rutaSubida(x.archivo)
+            if (!subido || !existsSync(subido)) throw new Error(`No hay un archivo subido llamado "${x.archivo}" (mira la herramienta archivos)`)
+            rutas.push(subido)
+            continue
+          }
           const datos = x.base64 ? Buffer.from(x.base64, 'base64') : await descargarUrl(x.url)
           if (!datos.length || datos.length > MAX_ADJUNTO) throw new Error(`Adjunto "${x.nombre}": vacío o de más de 50 MB`)
           mkdirSync(join(dir, String(i)))
@@ -162,6 +185,25 @@ function crearServidor() {
       return resultado(await cli(['send', ...rutas.flatMap((r) => ['--archivo', r]), ...o('--documento', a.documento), ...o('--una-vez', a.una_vez), '--', a.chat, ...(a.texto ? [a.texto] : [])]))
     })
   })
+
+  server.registerTool('subir', {
+    description: 'Prepara la subida de un archivo al servidor para enviarlo después por WhatsApp (send con adjuntos[].archivo), sin pasar su contenido por ti. Devuelve un enlace de un solo uso (10 min). Si puedes ejecutar comandos y tienes el archivo, súbelo con curl -T <archivo> <enlace>; si no, pide al usuario que abra el enlace y elija el archivo. Se borra solo a las 24 h.',
+    inputSchema: { nombre: z.string().describe('Nombre con que quedará, con extensión (decide el tipo): volante.png') },
+  }, async (a) => {
+    if (!base) return texto('subir solo está disponible con el servidor HTTP', true)
+    if (!rutaSubida(a.nombre)) return texto('Nombre no válido: letras, números, espacios y . _ - ( ); sin rutas', true)
+    for (const [t, p] of pendientes) if (p.expira < Date.now()) pendientes.delete(t)
+    if (pendientes.size >= 50) return texto('Demasiados enlaces pendientes; espera unos minutos', true)
+    const token = randomBytes(24).toString('hex')
+    pendientes.set(token, { nombre: a.nombre, expira: Date.now() + 10 * 60e3 })
+    const url = `${process.env.PUBLIC_URL ?? base}/subir/${token}`
+    return texto(`Enlace de subida (10 min, un solo uso): ${url}\nCon acceso a comandos: curl -T <ruta-del-archivo> ${url}\nSin él: pide al usuario que abra el enlace en su navegador y elija el archivo "${a.nombre}". Luego comprueba con la herramienta archivos. Se borra solo a las 24 h.`)
+  })
+
+  server.registerTool('archivos', {
+    description: 'Lista los archivos subidos al servidor que se pueden enviar por WhatsApp (send con adjuntos[].archivo), con su fecha de expiración (duran 24 h). Para subir uno nuevo usa la herramienta subir.',
+    annotations: { readOnlyHint: true },
+  }, async () => texto(JSON.stringify(subidos(), null, 2)))
 
   // Herramientas que leen mensajes: con `descargar` los adjuntos recibidos se devuelven como contenido de la respuesta.
   const conAdjuntos = (name, description, inputSchema, armar) => server.registerTool(name, {
@@ -237,6 +279,48 @@ function crearServidor() {
   return server
 }
 
+// GET /archivos (lista), PUT /archivos/<nombre> (sube; cuerpo = el archivo), DELETE /archivos/<nombre>.
+async function atenderArchivo(req, res, nombre) {
+  const json = (code, cuerpo) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(cuerpo))
+  if (!nombre) return req.method === 'GET' ? json(200, subidos()) : json(405, { error: 'GET /archivos o PUT/DELETE /archivos/<nombre>' })
+  const ruta = rutaSubida(nombre)
+  if (!ruta) return json(400, { error: 'Nombre no válido: letras, números, espacios y . _ - ( ); sin rutas' })
+  if (req.method === 'DELETE') return existsSync(ruta) ? (rmSync(ruta), json(200, { borrado: nombre })) : json(404, { error: 'No existe' })
+  if (req.method !== 'PUT') return json(405, { error: 'Usa PUT para subir' })
+  return recibir(req, res, ruta, nombre)
+}
+
+// Guarda el cuerpo de la petición como archivo subido. Devuelve true si se guardó.
+async function recibir(req, res, ruta, nombre) {
+  const json = (code, cuerpo, extra) => res.writeHead(code, { 'content-type': 'application/json', ...extra }).end(JSON.stringify(cuerpo))
+  const trozos = []
+  let n = 0
+  for await (const t of req) {
+    if ((n += t.length) > MAX_ADJUNTO) return json(413, { error: 'Más de 50 MB' }, { connection: 'close' })
+    trozos.push(t)
+  }
+  if (!n) return json(400, { error: 'Cuerpo vacío' })
+  mkdirSync(CARPETA, { recursive: true })
+  writeFileSync(ruta, Buffer.concat(trozos))
+  json(201, { nombre, bytes: n })
+  return true
+}
+
+// /subir/<token>: sin Bearer; el token (192 bits, un solo uso, 10 min) es la credencial. GET = página para elegir el archivo, PUT = subirlo.
+async function atenderSubida(req, res, token) {
+  const p = pendientes.get(token)
+  const texto = (code, t, tipo = 'text/plain') => res.writeHead(code, { 'content-type': `${tipo}; charset=utf-8`, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' }).end(t)
+  if (!p || p.expira < Date.now()) { pendientes.delete(token); return texto(404, 'Enlace caducado o ya usado. Pide uno nuevo.') }
+  if (req.method === 'GET') {
+    return texto(200, `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Subir archivo</title>
+<body style="font-family:sans-serif;max-width:30em;margin:3em auto;padding:0 1em"><h3>Subir «${p.nombre}»</h3>
+<input type=file id=f><p id=m></p>
+<script>f.onchange=async()=>{m.textContent='Subiendo...';const r=await fetch(location.href,{method:'PUT',body:f.files[0]});m.textContent=r.ok?'Listo. Ya puedes volver al chat.':'Error: '+await r.text()}</script>`, 'text/html')
+  }
+  if (req.method !== 'PUT') return texto(405, 'Usa GET o PUT')
+  if (await recibir(req, res, rutaSubida(p.nombre), p.nombre)) pendientes.delete(token)
+}
+
 if (process.argv.includes('--stdio')) {
   await crearServidor().connect(new StdioServerTransport())
 } else {
@@ -245,12 +329,19 @@ if (process.argv.includes('--stdio')) {
   const hash = (s) => createHash('sha256').update(s).digest()
   const esperado = hash(`Bearer ${TOKEN}`)
   const responder = (res, code, msg) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: msg }, id: null }))
+  limpiar()
+  setInterval(limpiar, 3600e3).unref()
   createServer(async (req, res) => {
     try {
-      if (req.url !== '/mcp') return responder(res, 404, 'No encontrado')
+      const subida = req.url.match(/^\/subir\/([a-f0-9]{48})$/)
+      if (subida) return await atenderSubida(req, res, subida[1])
+      const archivo = req.url.match(/^\/archivos(?:\/([^/?]*))?(?:\?.*)?$/)
+      if (req.url !== '/mcp' && !archivo) return responder(res, 404, 'No encontrado')
       if (!timingSafeEqual(hash(req.headers.authorization ?? ''), esperado)) return responder(res, 401, 'No autorizado')
+      if (archivo) return await atenderArchivo(req, res, archivo[1] && decodeURIComponent(archivo[1]))
       if (req.method !== 'POST') return responder(res, 405, 'Solo POST (servidor sin estado)')
-      const server = crearServidor()
+      const base = `${String(req.headers['x-forwarded-proto'] ?? 'http').split(',')[0]}://${req.headers['x-forwarded-host'] ?? req.headers.host}`
+      const server = crearServidor(base)
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
       res.on('close', () => { transport.close(); server.close() })
       await server.connect(transport)
