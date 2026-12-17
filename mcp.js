@@ -10,10 +10,11 @@ import { z } from 'zod'
 import { AUTH } from './rutas.js'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { lookup } from 'node:dns/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const MAIN = fileURLToPath(new URL('./main.js', import.meta.url))
@@ -53,6 +54,53 @@ const resultado = (r) => (r.code === 0 ? texto(r.out.trim() || r.err.trim() || '
 // Opciones del CLI a partir de params opcionales: true → --flag, valor → --flag valor, vacío → nada.
 const o = (flag, v) => (v == null || v === false ? [] : v === true ? [flag] : [flag, String(v)])
 
+// ---- Adjuntos: el servidor está en la nube, así que los archivos viajan dentro de la llamada (base64 / URL / contenido MCP).
+const MAX_ADJUNTO = 50 * 1024 * 1024 // por archivo enviado
+const MAX_RESPUESTA = 20 * 1024 * 1024 // total de archivos recibidos que se devuelven en una respuesta
+const MIME = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', mp4: 'video/mp4', mov: 'video/quicktime',
+  ogg: 'audio/ogg', opus: 'audio/ogg', mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav', pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', zip: 'application/zip',
+}
+
+async function conCarpeta(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'wa4ai-'))
+  try { return await fn(dir) } finally { rmSync(dir, { recursive: true, force: true }) }
+}
+
+const privada = (ip) => /^(::ffff:)?(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.)|^(::1|f[cd]|fe80)/i.test(ip)
+
+// shortcut: la IP se comprueba antes de descargar, no durante (rebinding de DNS); sin redirecciones; límite de tamaño por cabecera y al terminar.
+async function descargarUrl(texto) {
+  const url = new URL(texto)
+  if (url.protocol !== 'https:') throw new Error('Solo se aceptan URLs https')
+  for (const { address } of await lookup(url.hostname, { all: true })) if (privada(address)) throw new Error('URL no permitida: apunta a una red privada')
+  const r = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(60000) })
+  if (!r.ok) throw new Error(`La URL respondió ${r.status}`)
+  if (Number(r.headers.get('content-length')) > MAX_ADJUNTO) throw new Error('El archivo supera 50 MB')
+  return Buffer.from(await r.arrayBuffer())
+}
+
+// Rutas del servidor → solo el nombre del archivo (el cliente no tiene acceso a ese disco).
+const sinRutas = (x) => Array.isArray(x) ? x.map(sinRutas)
+  : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, k === 'archivo' && typeof v === 'string' ? basename(v.replace(/\\/g, '/')) : sinRutas(v)]))
+  : x
+
+// Los archivos de `dir` como contenido MCP: imagen, audio o recurso (blob).
+function archivosComoContenido(dir) {
+  const bloques = []
+  let total = 0
+  for (const nombre of readdirSync(dir)) {
+    const ruta = join(dir, nombre)
+    const mimeType = MIME[extname(nombre).slice(1).toLowerCase()] ?? 'application/octet-stream'
+    if ((total += statSync(ruta).size) > MAX_RESPUESTA) { bloques.push({ type: 'text', text: `${nombre}: no se adjunta (la respuesta supera 20 MB)` }); continue }
+    const data = readFileSync(ruta).toString('base64')
+    bloques.push(mimeType.startsWith('image/') ? { type: 'image', data, mimeType }
+      : mimeType.startsWith('audio/') ? { type: 'audio', data, mimeType }
+      : { type: 'resource', resource: { uri: `file:///${encodeURIComponent(nombre)}`, mimeType, blob: data } })
+  }
+  return bloques
+}
+
 function crearServidor() {
   const server = new McpServer({ name: 'wa4ai', version: '1.0.0' })
   // `--` antes de los textos libres: un texto que empiece con "-" no se confunde con una opción.
@@ -88,8 +136,47 @@ function crearServidor() {
     return texto('Sincronización iniciada en segundo plano')
   })
 
-  tool('send', 'Envía un mensaje de texto a un contacto o grupo. Solo con petición explícita del usuario.',
-    { chat, texto: z.string().min(1) }, (a) => ['send', '--', a.chat, a.texto])
+  server.registerTool('send', {
+    description: 'Envía texto y/o adjuntos (imagen, video, audio, documento) a un contacto o grupo. Solo con petición explícita del usuario. Cada adjunto va como `base64` (contenido del archivo) o como `url` https pública; máx. 50 MB. Con adjuntos, `texto` es el pie de foto.',
+    inputSchema: {
+      chat, texto: z.string().optional(),
+      adjuntos: z.array(z.object({ nombre: z.string().describe('Nombre con extensión (decide el tipo: .jpg, .mp4, .pdf...)'), base64: z.string().optional(), url: z.string().optional() })).optional(),
+      documento: z.boolean().optional().describe('Enviar las imágenes/videos/audios como documento'), una_vez: z.boolean().optional().describe('Ver una sola vez'),
+    },
+  }, async (a) => {
+    if (!a.texto && !a.adjuntos?.length) return texto('Falta el texto o algún adjunto', true)
+    return conCarpeta(async (dir) => {
+      const rutas = []
+      try {
+        for (const [i, x] of (a.adjuntos ?? []).entries()) {
+          if (!x.base64 === !x.url) throw new Error(`Adjunto "${x.nombre}": indica base64 o url (uno de los dos)`)
+          const datos = x.base64 ? Buffer.from(x.base64, 'base64') : await descargarUrl(x.url)
+          if (!datos.length || datos.length > MAX_ADJUNTO) throw new Error(`Adjunto "${x.nombre}": vacío o de más de 50 MB`)
+          mkdirSync(join(dir, String(i)))
+          // el nombre que ve quien recibe: solo el nombre, sin rutas ni caracteres raros
+          const ruta = join(dir, String(i), basename(x.nombre.replace(/\\/g, '/')).replace(/[<>:"|?*\x00-\x1f]/g, '_') || 'archivo')
+          writeFileSync(ruta, datos)
+          rutas.push(ruta)
+        }
+      } catch (e) { return texto(e.message, true) }
+      return resultado(await cli(['send', ...rutas.flatMap((r) => ['--archivo', r]), ...o('--documento', a.documento), ...o('--una-vez', a.una_vez), '--', a.chat, ...(a.texto ? [a.texto] : [])]))
+    })
+  })
+
+  // Herramientas que leen mensajes: con `descargar` los adjuntos recibidos se devuelven como contenido de la respuesta.
+  const conAdjuntos = (name, description, inputSchema, armar) => server.registerTool(name, {
+    description,
+    inputSchema: { ...inputSchema, descargar: z.boolean().optional().describe('Incluir en la respuesta los archivos recibidos (imágenes, audio, documentos; máx. 20 MB en total)') },
+  }, async (a) => {
+    if (!a.descargar) return resultado(await cli(armar(a, [])))
+    return conCarpeta(async (dir) => {
+      const r = await cli(armar(a, ['--descargar', dir]))
+      if (r.code !== 0) return resultado(r)
+      let salida = r.out
+      try { salida = JSON.stringify(sinRutas(JSON.parse(r.out)), null, 2) } catch { /* no era JSON: se deja tal cual */ }
+      return { content: [{ type: 'text', text: salida }, ...archivosComoContenido(dir)] }
+    })
+  })
 
   tool('contacts', 'Busca contactos guardados por nombre o número (sin conexión; con `sync` descarga la agenda de WhatsApp antes). Devuelve JSON con nombre, número, jid y lid.',
     { texto: z.string().optional().describe('Nombre o número a buscar; vacío = todos'), todos: z.boolean().optional().describe('Incluir también a quienes no tienes guardados'), sync: z.boolean().optional() },
@@ -102,23 +189,23 @@ function crearServidor() {
   tool('search', 'Busca por nombre en contactos y grupos a la vez y devuelve su número o id. Úsala para resolver "mándale a Sara".',
     { texto: z.string().min(1), todos: z.boolean().optional() }, (a) => ['search', '--json', ...o('--todos', a.todos), a.texto], { annotations: lectura })
 
-  tool('messages', 'Lee mensajes guardados de UN chat. Por defecto NO los marca como leídos.', {
+  conAdjuntos('messages', 'Lee mensajes guardados de UN chat. Por defecto NO los marca como leídos.', {
     chat, n: z.number().int().min(0).optional().describe('Cuántos (20 por defecto, 0 = todos)'),
     no_leidos: z.boolean().optional(), mios: z.boolean().optional(), suyos: z.boolean().optional(), de: z.string().optional().describe('Solo en grupos: de quién'),
     fecha: z.string().optional().describe('AAAA-MM-DD'), desde: z.string().optional(), hasta: z.string().optional(), buscar: z.string().optional().describe('Texto contenido'),
     solo_adjuntos: z.boolean().optional(), historial: z.boolean().optional().describe('Pedir más historial a WhatsApp'),
     marcar_leidos: z.boolean().optional().describe('Avisar a WhatsApp de que los leíste (doble check azul)'),
-  }, (a) => ['messages', '--json', ...o('-n', a.n), ...o('--no-leidos', a.no_leidos), ...o('--mios', a.mios), ...o('--suyos', a.suyos), ...o('--de', a.de),
+  }, (a, extra) => ['messages', '--json', ...extra, ...o('-n', a.n), ...o('--no-leidos', a.no_leidos), ...o('--mios', a.mios), ...o('--suyos', a.suyos), ...o('--de', a.de),
     ...o('--fecha', a.fecha), ...o('--desde', a.desde), ...o('--hasta', a.hasta), ...o('--buscar', a.buscar), ...o('--solo-adjuntos', a.solo_adjuntos),
     ...o('--historial', a.historial), ...(a.marcar_leidos ? [] : ['--unread']), '--', a.chat])
 
-  tool('unread', 'Todos los mensajes sin leer, agrupados por chat (JSON). No los marca como leídos salvo marcar.',
-    { marcar: z.boolean().optional(), sin_grupos: z.boolean().optional() }, (a) => ['unread', '--json', ...o('--marcar', a.marcar), ...o('--sin-grupos', a.sin_grupos)])
+  conAdjuntos('unread', 'Todos los mensajes sin leer, agrupados por chat (JSON). No los marca como leídos salvo marcar.',
+    { marcar: z.boolean().optional(), sin_grupos: z.boolean().optional() }, (a, extra) => ['unread', '--json', ...extra, ...o('--marcar', a.marcar), ...o('--sin-grupos', a.sin_grupos)])
 
-  tool('prefix', 'Mensajes nuevos que el usuario envió empezando con un prefijo (p. ej. "IA:"): son órdenes para ti. Cada mensaje se entrega una sola vez.', {
+  conAdjuntos('prefix', 'Mensajes nuevos que el usuario envió empezando con un prefijo (p. ej. "IA:"): son órdenes para ti. Cada mensaje se entrega una sola vez.', {
     prefijo: z.string().min(1), esperar: z.number().min(0).max(50).optional().describe('Segundos a esperar si no hay nada'),
     ver: z.boolean().optional().describe('No marcar como entregados'), todos: z.boolean().optional().describe('Incluir los ya entregados'),
-  }, (a) => ['prefix', '--json', ...o('--esperar', a.esperar), ...o('--ver', a.ver), ...o('--todos', a.todos), '--', a.prefijo])
+  }, (a, extra) => ['prefix', '--json', ...extra, ...o('--esperar', a.esperar), ...o('--ver', a.ver), ...o('--todos', a.todos), '--', a.prefijo])
 
   tool('chats', 'Chats recientes con su último mensaje y cuántos sin leer (sin conexión, JSON).', { n: z.number().int().min(0).optional().describe('20 por defecto') },
     (a) => ['chats', '--json', ...o('-n', a.n)], { online: false, annotations: lectura })

@@ -14,5 +14,11 @@ const ch = await llamar('chats', { n: 2 })
 assert.ok(Array.isArray(JSON.parse(ch.content[0].text)))
 assert.ok((await llamar('logout', { confirmar: false })).isError) // sin confirmar no llega al CLI
 assert.ok((await llamar('send', { chat: 'x' })).isError)         // falta texto: rechazado por el esquema
+// send con adjuntos: todo esto se rechaza antes de conectar a WhatsApp
+const rechazo = async (adjuntos) => { const r = await llamar('send', { chat: 'x', adjuntos }); assert.ok(r.isError); return r.content[0].text }
+assert.match(await rechazo([{ nombre: 'a.png' }]), /base64 o url/)
+assert.match(await rechazo([{ nombre: 'a.png', url: 'http://example.com/a.png' }]), /https/)
+assert.match(await rechazo([{ nombre: 'a.png', url: 'https://localhost/a.png' }]), /privada/)
+assert.match(await rechazo([{ nombre: 'a.png', base64: '' }]), /base64 o url/)
 await c.close()
 console.log('ok')

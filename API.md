@@ -454,4 +454,4 @@ Código de salida: `0` si todo salió bien, `1` si hubo error.
 - Local por stdio: `node mcp.js --stdio`.
 - Docker (Northflank u otro): `docker build -t wa4ai .`; puerto 3000, variable `MCP_TOKEN` y un volumen persistente montado en `/data` (ahí queda `auth/`). Una sola réplica: dos copias con la misma sesión se desconectan entre sí.
 - Las llamadas se ejecutan de una en una; mientras corre `sync` (o la sincronización tras vincular) las demás responden que están ocupadas.
-- No incluye adjuntos (enviar ni descargar).
+- Adjuntos: `send` acepta `adjuntos` (cada uno con `nombre` y `base64` o `url` https pública; máx. 50 MB; `documento` y `una_vez` como en el CLI). `messages`, `unread` y `prefix` aceptan `descargar: true` y devuelven los archivos recibidos como contenido de la respuesta (imagen, audio o recurso; máx. 20 MB en total).
