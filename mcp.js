@@ -138,11 +138,11 @@ function crearServidor() {
 
   server.registerTool('send', {
     description: 'Envía texto y/o adjuntos (imagen, video, audio, documento) a un contacto o grupo. Solo con petición explícita del usuario. Cada adjunto va como `base64` (contenido del archivo) o como `url` https pública; máx. 50 MB. Con adjuntos, `texto` es el pie de foto.',
-    inputSchema: {
+    inputSchema: z.object({
       chat, texto: z.string().optional(),
       adjuntos: z.array(z.object({ nombre: z.string().describe('Nombre con extensión (decide el tipo: .jpg, .mp4, .pdf...)'), base64: z.string().optional(), url: z.string().optional() })).optional(),
       documento: z.boolean().optional().describe('Enviar las imágenes/videos/audios como documento'), una_vez: z.boolean().optional().describe('Ver una sola vez'),
-    },
+    }).strict(), // un parámetro mal escrito (p. ej. `imagen`) falla en vez de enviar solo el texto
   }, async (a) => {
     if (!a.texto && !a.adjuntos?.length) return texto('Falta el texto o algún adjunto', true)
     return conCarpeta(async (dir) => {

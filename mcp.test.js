@@ -20,5 +20,7 @@ assert.match(await rechazo([{ nombre: 'a.png' }]), /base64 o url/)
 assert.match(await rechazo([{ nombre: 'a.png', url: 'http://example.com/a.png' }]), /https/)
 assert.match(await rechazo([{ nombre: 'a.png', url: 'https://localhost/a.png' }]), /privada/)
 assert.match(await rechazo([{ nombre: 'a.png', base64: '' }]), /base64 o url/)
+const mal = await llamar('send', { chat: 'x', texto: 'hola', imagen: 'abc' }) // parámetro inventado: no debe enviarse solo el texto
+assert.ok(mal.isError && /imagen|unrecognized/i.test(mal.content[0].text), mal.content[0].text)
 await c.close()
 console.log('ok')
